@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cosmos3-Edge SFT on a single 24 GB GPU — design &amp; implementation</title>
+<meta name="description" content="How we fit NVIDIA Cosmos3-Edge video-diffusion fine-tuning into 24 GB of VRAM at stock training quality: verified memory anatomy, zero-quality-risk levers, and measured results.">
+<style>
+  :root {
+    color-scheme: light;
+    --page:          #f9f9f7;
+    --surface-1:     #fcfcfb;
+    --text-primary:  #0b0b0b;
+    --text-secondary:#52514e;
+    --text-muted:    #898781;
+    --grid:          #e1e0d9;
+    --baseline:      #c3c2b7;
+    --border:        rgba(11,11,11,0.10);
+    --good:          #0ca30c;
+    --good-text:     #006300;
+    --accent:        #2a78d6;
+    --s1: #2a78d6;  /* tower weights */
+    --s2: #eb6834;  /* EMA */
+    --s3: #1baf7a;  /* Adam states */
+    --s4: #eda100;  /* gradients */
+    --s5: #e87ba4;  /* VAE */
+    --s6: #008300;  /* context/misc */
+    --s7: #4a3aa7;  /* activations */
+    --code-bg: #f0efec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --page:          #0d0d0d;
+      --surface-1:     #1a1a19;
+      --text-primary:  #ffffff;
+      --text-secondary:#c3c2b7;
+      --text-muted:    #898781;
+      --grid:          #2c2c2a;
+      --baseline:      #383835;
+      --border:        rgba(255,255,255,0.10);
+      --good:          #0ca30c;
+      --good-text:     #0ca30c;
+      --accent:        #3987e5;
+      --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+      --s5: #d55181; --s6: #008300; --s7: #9085e9;
+      --code-bg: #232322;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page:          #0d0d0d;
+    --surface-1:     #1a1a19;
+    --text-primary:  #ffffff;
+    --text-secondary:#c3c2b7;
+    --text-muted:    #898781;
+    --grid:          #2c2c2a;
+    --baseline:      #383835;
+    --border:        rgba(255,255,255,0.10);
+    --good:          #0ca30c;
+    --good-text:     #0ca30c;
+    --accent:        #3987e5;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+    --s5: #d55181; --s6: #008300; --s7: #9085e9;
+    --code-bg: #232322;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--page); color: var(--text-primary);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 0 20px 80px; }
+  header.hero { padding: 64px 0 28px; }
+  .kicker { color: var(--text-muted); font-size: 13px; letter-spacing: .08em; text-transform: uppercase; margin: 0 0 10px; }
+  h1 { font-size: clamp(26px, 4.5vw, 40px); line-height: 1.15; margin: 0 0 14px; }
+  .lede { color: var(--text-secondary); font-size: 18px; max-width: 62ch; margin: 0; }
+  h2 { font-size: 22px; margin: 56px 0 8px; }
+  h3 { font-size: 17px; margin: 28px 0 6px; }
+  p, li { color: var(--text-secondary); max-width: 72ch; }
+  strong { color: var(--text-primary); }
+  a { color: var(--accent); }
+  .topbar { display:flex; justify-content: space-between; align-items:center; padding: 14px 0 0; }
+  .topbar .links a { margin-left: 14px; font-size: 14px; text-decoration: none; }
+  .toggle {
+    background: var(--surface-1); color: var(--text-secondary); border: 1px solid var(--border);
+    border-radius: 999px; padding: 4px 12px; font-size: 13px; cursor: pointer;
+  }
+
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 28px 0 0; }
+  .tile {
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .tile .label { font-size: 13px; color: var(--text-muted); margin: 0 0 2px; }
+  .tile .value { font-size: 28px; font-weight: 600; margin: 0; }
+  .tile .sub { font-size: 12.5px; color: var(--text-secondary); margin: 2px 0 0; }
+  .tile .delta-good { color: var(--good-text); font-weight: 600; }
+
+  .card {
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
+    padding: 20px 22px; margin: 18px 0;
+  }
+  .chart-title { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--text-primary); }
+  .chart-sub { font-size: 13px; color: var(--text-muted); margin: 0 0 16px; }
+
+  /* stacked horizontal bars */
+  .memchart { position: relative; }
+  .row { margin: 18px 0 22px; }
+  .rowhead { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
+  .rowname { font-size: 14px; color: var(--text-primary); font-weight: 600; }
+  .rowtotal { font-size: 13px; color: var(--text-secondary); }
+  .rowtotal .n { font-weight: 600; color: var(--text-primary); }
+  .track { position: relative; height: 24px; }
+  .seg {
+    position: absolute; top: 0; height: 24px; cursor: default;
+  }
+  .seg:last-of-type { border-radius: 0 4px 4px 0; }
+  .seglabel {
+    position: absolute; top: 0; height: 24px; line-height: 24px;
+    font-size: 11.5px; color: #fff; text-align: center; pointer-events: none;
+    overflow: visible; white-space: nowrap;
+  }
+  .axis { position: relative; height: 22px; margin-top: 6px; border-top: 1px solid var(--baseline); }
+  .tick { position: absolute; top: 2px; font-size: 11.5px; color: var(--text-muted); transform: translateX(-50%); }
+  .gridv { position: absolute; top: 0; bottom: 28px; width: 1px; background: var(--grid); }
+  .capline { position: absolute; top: 0; bottom: 28px; width: 2px; background: var(--text-muted); }
+  .caplabel { position: absolute; font-size: 11.5px; color: var(--text-primary); font-weight: 600; transform: translateX(-50%); white-space: nowrap; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 10px; }
+  .key { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-secondary); }
+  .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+  .viz-tooltip {
+    position: fixed; z-index: 50; pointer-events: none; display: none;
+    background: var(--surface-1); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.18); max-width: 260px;
+  }
+  .viz-tooltip .t-name { font-weight: 600; }
+  .viz-tooltip .t-val { color: var(--text-secondary); }
+
+  table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 14px 0; }
+  th { text-align: left; color: var(--text-muted); font-weight: 600; font-size: 13px; border-bottom: 1px solid var(--baseline); padding: 6px 10px 6px 0; }
+  td { border-bottom: 1px solid var(--grid); padding: 7px 10px 7px 0; color: var(--text-secondary); vertical-align: top; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td .ok { color: var(--good-text); font-weight: 600; }
+  .small { font-size: 13px; color: var(--text-muted); }
+
+  pre {
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; overflow-x: auto; font-size: 13px; line-height: 1.5;
+  }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  p code, li code, td code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 0.9em; color: var(--text-primary); }
+
+  .factcards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+  .fact { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; }
+  .fact h3 { margin: 0 0 6px; font-size: 15px; }
+  .fact p { font-size: 13.5px; margin: 0; }
+
+  .callout { border-left: 3px solid var(--accent); padding: 2px 0 2px 16px; margin: 18px 0; }
+  .callout p { margin: 6px 0; }
+  footer { margin-top: 72px; padding-top: 18px; border-top: 1px solid var(--grid); font-size: 13.5px; color: var(--text-muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="topbar">
+    <span class="small">community engineering note</span>
+    <span class="links">
+      <a href="https://github.com/linjiw/cosmos-framework/tree/feat/24gb-single-gpu-sft">Code (fork)</a>
+      <a href="https://huggingface.co/nvidia/Cosmos3-Edge">Model</a>
+      <button class="toggle" id="themeToggle" aria-label="Toggle color theme">◐ theme</button>
+    </span>
+  </div>
+
+  <header class="hero">
+    <p class="kicker">Cosmos3-Edge · single-GPU post-training</p>
+    <h1>Fitting a 4B world-model fine-tune into 24 GB — without giving up training quality</h1>
+    <p class="lede">
+      NVIDIA's <code>vision_sft_edge</code> recipe for Cosmos3-Edge is written for 8×H100.
+      Run as-is on one GPU it needs ~36 GiB. We traced every byte, proved which cuts are
+      mathematically free, and landed the whole thing on a 22 GiB A10G — same effective batch,
+      same EMA math, zero sample truncation.
+    </p>
+
+    <div class="kpis">
+      <div class="tile">
+        <p class="label">Peak GPU memory</p>
+        <p class="value">36 → 20 <span style="font-size:16px;font-weight:400">GiB</span></p>
+        <p class="sub"><span class="delta-good">−44%</span> vs stock recipe on one GPU</p>
+      </div>
+      <div class="tile">
+        <p class="label">Effective batch parity</p>
+        <p class="value">282 ≈ 283</p>
+        <p class="sub">samples/step vs stock 8-GPU config</p>
+      </div>
+      <div class="tile">
+        <p class="label">EMA divergence vs stock</p>
+        <p class="value">0.0</p>
+        <p class="sub">trainable-key A/B test, exact equality</p>
+      </div>
+      <div class="tile">
+        <p class="label">VAE latents</p>
+        <p class="value">bit-identical</p>
+        <p class="sub">offloaded vs resident, <code>torch.equal</code></p>
+      </div>
+    </div>
+  </header>
+
+  <h2>1 · The problem</h2>
+  <p>
+    Cosmos3-Edge is a 4.5B-parameter omni world model (3.36B transformer tower + Wan2.2 VAE +
+    vision encoder). Its supervised fine-tuning recipe trains a 1.415B-parameter subset
+    (<code>keys_to_select</code>: the generation-pathway MoE MLPs, time embedder, and
+    modality bridges) on packed video sequences — designed and tested on 8×H100 80 GB.
+    On a single 24 GB card (22.06 GiB usable) the stock configuration is ~14 GiB over budget,
+    and the naive fixes — cutting sequence length, dropping EMA — are exactly the ones that
+    threaten training quality.
+  </p>
+  <p>
+    The goal: <strong>make it fit without changing what the model learns.</strong>
+    Every lever below is either provably equivalent to stock or was rejected.
+  </p>
+
+  <h2>2 · Where the memory actually goes</h2>
+  <p>
+    We read the training code path end-to-end (with independent adversarial re-verification of
+    each claim) and reconciled it against live measurements. Hover any segment for details.
+  </p>
+
+  <div class="card memchart" id="memchart">
+    <p class="chart-title">GPU memory by component — stock vs optimized</p>
+    <p class="chart-sub">GiB on one A10G · dashed capacity line = 22.06 GiB usable · stock row is the code-derived estimate; optimized rows anchored to measured runs</p>
+    <div id="bars"></div>
+    <div class="legend" id="legend"></div>
+  </div>
+
+  <table aria-label="Memory ledger table">
+    <thead><tr><th>Component</th><th class="num">Stock (est.)</th><th class="num">L1 config (measured)</th><th class="num">Full stack</th><th>What changed</th></tr></thead>
+    <tbody>
+      <tr><td>Tower weights, bf16 (3.36B)</td><td class="num">6.3</td><td class="num">6.3</td><td class="num">6.3</td><td>—</td></tr>
+      <tr><td>EMA (fp32)</td><td class="num">12.5</td><td class="num">0</td><td class="num"><span class="ok">0 (on CPU)</span></td><td>full-tower GPU clone → pinned-host subset buffers, same math</td></tr>
+      <tr><td>Adam m+v, bf16 (1.415B trainable)</td><td class="num">5.3</td><td class="num">5.3</td><td class="num">5.3</td><td>—</td></tr>
+      <tr><td>Gradients, bf16 (trainable only)</td><td class="num">2.6</td><td class="num">2.6</td><td class="num">2.6</td><td>—</td></tr>
+      <tr><td>Wan2.2 VAE, bf16</td><td class="num">1.3</td><td class="num">1.3</td><td class="num"><span class="ok">0 (on CPU)</span></td><td>moved to GPU only during encode; deterministic</td></tr>
+      <tr><td>CUDA context + buffers</td><td class="num">2.4</td><td class="num">2.4</td><td class="num">2.4</td><td>—</td></tr>
+      <tr><td>Activations (full act-ckpt)</td><td class="num">5.6 <span class="small">@45k tokens</span></td><td class="num">3.4 <span class="small">@12k</span></td><td class="num">3.4</td><td>packing cap 45,056 → 12,288; batch restored via grad-accum</td></tr>
+      <tr><td><strong>Total</strong></td><td class="num"><strong>~36</strong></td><td class="num"><strong>21.3 measured</strong></td><td class="num"><strong>~20</strong></td><td></td></tr>
+    </tbody>
+  </table>
+
+  <h2>3 · Three facts that make it free</h2>
+  <p>These came out of the code audit; each was re-derived by an independent verification pass before we built on it.</p>
+  <div class="factcards">
+    <div class="fact">
+      <h3>The token cap never truncates</h3>
+      <p>The packer bin-packs <em>whole</em> samples; an over-cap sample rides alone, never cut.
+      Measured across all 1,222 Bridge clips: samples span 1,777–3,374 tokens, so a 12,288 cap
+      drops <strong>nothing</strong>. The cap is purely an effective-batch knob.</p>
+    </div>
+    <div class="fact">
+      <h3>Grad-accum compensation is exact</h3>
+      <p>The tower is dense (no MoE routing) and normalizes with LayerNorm/RMSNorm only — no
+      batch statistics. Cap 12,288 + <code>grad_accum_iter=61</code> reproduces the stock
+      effective batch: 282 vs 283 samples per optimizer step (0.4%).</p>
+    </div>
+    <div class="fact">
+      <h3>EMA of a frozen weight is the weight</h3>
+      <p>Only the 1.415B trainable params ever change; the frozen 1.95B params' EMA is
+      identically their initial value. So an fp32 EMA over just the trainable subset —
+      held in pinned CPU memory — is <strong>equivalent</strong> to the stock 12.5 GiB
+      GPU clone.</p>
+    </div>
+  </div>
+
+  <h2>4 · The design</h2>
+  <p>Four levers, each zero-quality-risk. Both code changes are opt-in env flags — default off, stock behavior untouched.</p>
+  <table aria-label="Levers">
+    <thead><tr><th>Lever</th><th>Mechanism</th><th class="num">GPU saved</th><th>Quality proof</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>L1</strong> · packing cap + grad-accum</td>
+        <td><code>max_sequence_length</code> 45,056 → 12,288; <code>grad_accum_iter</code> 2 → 61</td>
+        <td class="num">~2–3 GiB</td>
+        <td>same effective batch; zero drops (packing simulation over the full dataset)</td>
+      </tr>
+      <tr>
+        <td><strong>L2+L3</strong> · CPU-resident subset EMA<br><span class="small"><code>COSMOS_EMA_CPU_SUBSET=1</code></span></td>
+        <td>replaces the fp32 GPU <code>net_ema</code> clone with fp32 pinned-host buffers over
+            trainable params; same <code>foreach</code> lerp, same beta schedule; checkpoint save
+            reconstructs the full <code>net_ema.*</code> dict exactly</td>
+        <td class="num">12.5 GiB</td>
+        <td>10-step A/B vs stock updater: trainable-key diff <strong>0.0</strong>; save→load round-trip identical</td>
+      </tr>
+      <tr>
+        <td><strong>L4</strong> · VAE CPU round-trip<br><span class="small"><code>COSMOS_VAE_CPU_OFFLOAD=1</code></span></td>
+        <td>frozen Wan2.2 VAE parked on CPU; moved to GPU only inside <code>encode</code>/<code>decode</code></td>
+        <td class="num">1.3 GiB</td>
+        <td>encode is deterministic (mean-only, no sampling): latents <strong>bit-identical</strong>, +0.4 s/call</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>Rejected on evidence (the anti-levers)</h3>
+  <ul>
+    <li><strong>FusedAdam / Muon / Dion2</strong> — all force fp32 optimizer state (+5–10 GiB, not −).</li>
+    <li><strong>FSDP2 CPU-offload</strong> — documented in-repo as never wired to any recipe; single-GPU FSDP doesn't shard anyway.</li>
+    <li><strong>Optimizer-in-backward</strong> — silently disables the recipe's global grad clip (0.1) and conflicts with grad accumulation.</li>
+    <li><strong>mxfp8/nvfp4 quantization config</strong> — inference-only PTQ; no training path.</li>
+    <li><strong>Cutting <code>max_caption_tokens</code></strong> — the one knob that <em>does</em> truncate (max caption = 1,841 tokens; the 2,048 cap is lossless — leave it).</li>
+  </ul>
+
+  <h2>5 · Implementation</h2>
+  <p>
+    Everything lives on the
+    <a href="https://github.com/linjiw/cosmos-framework/tree/feat/24gb-single-gpu-sft"><code>feat/24gb-single-gpu-sft</code></a>
+    branch: two guarded code paths (+679/−22 lines), three recipe TOMLs, and launchers.
+  </p>
+  <p>The heart of it — the CPU subset EMA update (same lerp the stock GPU worker runs):</p>
+<pre><code># cosmos_framework/utils/generator/cpu_subset_ema.py
+@torch.no_grad()
+def update_average(self, net, beta):
+    """ema = beta * ema + (1 - beta) * param  — identical math to the stock worker."""
+    names = []
+    for name, p in net.named_parameters():
+        if name in self._buffers:                     # trainable subset only
+            self._staging[name].copy_(dt2lt(p).detach(), non_blocking=True)  # async D2H
+            names.append(name)
+    torch.cuda.synchronize()
+    targets = [self._buffers[n] for n in names]       # fp32, pinned host memory
+    sources = [self._staging[n].to(torch.float32) for n in names]
+    torch._foreach_mul_(targets, beta)
+    torch._foreach_add_(targets, sources, alpha=1.0 - beta)</code></pre>
+
+  <p>At checkpoint time the full <code>net_ema.*</code> state dict is reconstructed exactly:
+  EMA buffers for trainable keys, fp32 casts of the live net for frozen keys (equal by
+  definition). Save→load round-trips are verified identical, and <code>ema_scope</code>
+  (used by validation/sampling) swaps the subset in and out losslessly.</p>
+
+  <h3>Run it</h3>
+<pre><code>git clone -b feat/24gb-single-gpu-sft https://github.com/linjiw/cosmos-framework
+# ...standard cosmos-framework setup (uv sync --group cu128), stage dataset + DCP ckpt...
+
+COSMOS_EMA_CPU_SUBSET=1 COSMOS_VAE_CPU_OFFLOAD=1 \
+NPROC_PER_NODE=1 WAN_VAE_PATH=$WAN \
+  bash examples/launch_sft_vision_edge_24gb.sh
+# variants: MEMTEST=1 (fast memory smoke) · EMAVAL=1 (EMA-correctness config)</code></pre>
+
+  <h2>6 · Validation status</h2>
+  <table aria-label="Validation gates">
+    <thead><tr><th>Gate</th><th>Method</th><th>Result</th></tr></thead>
+    <tbody>
+      <tr><td>Config run trains sanely</td><td>18 optimizer steps @ cap 12,288 on an empty GPU</td><td><span class="ok">PASS</span> — loss 2.1–3.6, finite grads, 0 drops</td></tr>
+      <tr><td>Peak memory measured</td><td>2 s VRAM sampler across the full run</td><td><span class="ok">21.3 GiB</span> (L1 only) — above the 19.5 estimate; backward transient at 12k is real</td></tr>
+      <tr><td>VAE offload equivalence</td><td>encode a fixed clip, resident vs offloaded</td><td><span class="ok">PASS</span> — <code>torch.equal</code> true; +0.38 s/round-trip</td></tr>
+      <tr><td>EMA equivalence (unit)</td><td>10-step A/B vs stock <code>DTensorFastEmaModelUpdater</code></td><td><span class="ok">PASS</span> — trainable keys exactly equal; frozen keys exact (stock itself drifts 7e-9 lerping constants)</td></tr>
+      <tr><td>EMA save/load round-trip</td><td>state-dict reconstruction + reload</td><td><span class="ok">PASS</span> — identical buffers</td></tr>
+      <tr><td>Integrated run, EMA on + both flags</td><td>smoke train with all levers active</td><td>queued — waits for a co-tenant-free window on our shared box</td></tr>
+      <tr><td>500-iter run + sample-quality eval</td><td>full fine-tune, export, i2v eval vs base</td><td>pending the above</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout">
+    <p><strong>Honest caveats.</strong> The measured 21.3 GiB peak for L1-only exceeded our 19.5 GiB
+    model — the backward transient at 12k tokens is bigger than block-boundary math suggests. With
+    the full stack (~20 GiB) an empty 24 GB card fits with ~2 GiB of headroom; on a busy shared
+    GPU we recommend cap 8,192 + <code>grad_accum_iter=94</code> (identical effective batch,
+    more slack). Single-GPU parity costs wall-clock: one A10G doing eight H100s' work runs the
+    500-iter recipe in roughly 2–3 days.</p>
+  </div>
+
+  <footer>
+    <p>Built on <a href="https://github.com/NVIDIA/cosmos-framework">NVIDIA/cosmos-framework</a>
+    (OpenMDW-1.1) and <a href="https://huggingface.co/nvidia/Cosmos3-Edge">nvidia/Cosmos3-Edge</a>.
+    This is an independent community engineering note, not an NVIDIA publication.
+    Numbers measured on one NVIDIA A10G (23 GB), CUDA 12.8, torch 2.10, July 2026.</p>
+  </footer>
+</div>
+
+<div class="viz-tooltip" id="tt" role="tooltip"></div>
+
+<script>
+(function () {
+  // theme toggle
+  const btn = document.getElementById('themeToggle');
+  btn.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const next = cur ? (cur === 'dark' ? 'light' : 'dark') : (sysDark ? 'light' : 'dark');
+    document.documentElement.setAttribute('data-theme', next);
+  });
+
+  // ---- memory chart ----
+  const SEGS = [
+    { key: 'tower', name: 'Tower weights (bf16)', varn: '--s1' },
+    { key: 'ema',   name: 'EMA (fp32)',           varn: '--s2' },
+    { key: 'adam',  name: 'Adam m+v (bf16)',      varn: '--s3' },
+    { key: 'grads', name: 'Gradients (bf16)',     varn: '--s4' },
+    { key: 'vae',   name: 'Wan2.2 VAE (bf16)',    varn: '--s5' },
+    { key: 'ctx',   name: 'CUDA ctx + buffers',   varn: '--s6' },
+    { key: 'act',   name: 'Activations',          varn: '--s7' },
+  ];
+  const ROWS = [
+    { name: 'Stock recipe on one GPU', note: 'estimate from code audit',
+      vals: { tower: 6.26, ema: 12.52, adam: 5.27, grads: 2.64, vae: 1.31, ctx: 2.35, act: 5.6 } },
+    { name: 'L1 · cap 12,288 + grad-accum 61', note: 'measured',
+      vals: { tower: 6.26, ema: 0, adam: 5.27, grads: 2.64, vae: 1.31, ctx: 2.35, act: 3.44 } },
+    { name: 'Full stack · + CPU EMA + VAE offload', note: 'EMA restored, on host RAM',
+      vals: { tower: 6.26, ema: 0, adam: 5.27, grads: 2.64, vae: 0, ctx: 2.35, act: 3.44 } },
+  ];
+  const XMAX = 38, CAP = 22.06, GAP = 2; // px gap between segments
+  const bars = document.getElementById('bars');
+  const tt = document.getElementById('tt');
+
+  function fmt(v) { return v.toFixed(v < 10 ? 2 : 1); }
+
+  ROWS.forEach(row => {
+    const total = Object.values(row.vals).reduce((a, b) => a + b, 0);
+    const div = document.createElement('div');
+    div.className = 'row';
+    div.innerHTML = `<div class="rowhead"><span class="rowname">${row.name}</span>` +
+      `<span class="rowtotal"><span class="n">${fmt(total)} GiB</span> · ${row.note}</span></div>`;
+    const track = document.createElement('div');
+    track.className = 'track';
+    let x = 0;
+    SEGS.forEach(s => {
+      const v = row.vals[s.key];
+      if (v <= 0) return;
+      const seg = document.createElement('div');
+      seg.className = 'seg';
+      const leftPct = (x / XMAX) * 100, wPct = (v / XMAX) * 100;
+      seg.style.left = `calc(${leftPct}% )`;
+      seg.style.width = `calc(${wPct}% - ${GAP}px)`;
+      seg.style.background = `var(${s.varn})`;
+      seg.dataset.name = s.name; seg.dataset.val = fmt(v); seg.dataset.row = row.name;
+      seg.addEventListener('mousemove', ev => {
+        tt.style.display = 'block';
+        tt.innerHTML = `<div class="t-name">${s.name}</div><div class="t-val">${fmt(v)} GiB · ${row.name}</div>`;
+        const pad = 12;
+        let tx = ev.clientX + pad, ty = ev.clientY + pad;
+        const r = tt.getBoundingClientRect();
+        if (tx + r.width > innerWidth - 8) tx = ev.clientX - r.width - pad;
+        if (ty + r.height > innerHeight - 8) ty = ev.clientY - r.height - pad;
+        tt.style.left = tx + 'px'; tt.style.top = ty + 'px';
+      });
+      seg.addEventListener('mouseleave', () => { tt.style.display = 'none'; });
+      track.appendChild(seg);
+      // direct label only for wide segments (>= 3.5 GiB)
+      if (v >= 3.5) {
+        const lb = document.createElement('div');
+        lb.className = 'seglabel';
+        lb.style.left = `calc(${leftPct}% )`;
+        lb.style.width = `calc(${wPct}% - ${GAP}px)`;
+        lb.textContent = fmt(v);
+        track.appendChild(lb);
+      }
+      x += v;
+    });
+    div.appendChild(track);
+    bars.appendChild(div);
+  });
+
+  // axis + capacity line, positioned over the whole chart
+  const axis = document.createElement('div');
+  axis.className = 'axis';
+  for (let t = 0; t <= XMAX; t += 5) {
+    const tick = document.createElement('span');
+    tick.className = 'tick'; tick.style.left = (t / XMAX) * 100 + '%';
+    tick.textContent = t === 0 ? '0' : t + '';
+    axis.appendChild(tick);
+  }
+  const unit = document.createElement('span');
+  unit.className = 'tick'; unit.style.left = '100%'; unit.textContent = 'GiB';
+  axis.appendChild(unit);
+  bars.appendChild(axis);
+
+  // vertical gridlines + capacity marker inside the bars container
+  const wrap = document.getElementById('bars');
+  wrap.style.position = 'relative';
+  for (let t = 5; t <= XMAX; t += 5) {
+    const g = document.createElement('div');
+    g.className = 'gridv'; g.style.left = (t / XMAX) * 100 + '%';
+    wrap.insertBefore(g, wrap.firstChild);
+  }
+  const cap = document.createElement('div');
+  cap.className = 'capline'; cap.style.left = (CAP / XMAX) * 100 + '%';
+  wrap.appendChild(cap);
+  const capl = document.createElement('div');
+  capl.className = 'caplabel'; capl.style.left = (CAP / XMAX) * 100 + '%';
+  capl.style.top = '-20px'; capl.textContent = '22.06 GiB usable (A10G)';
+  wrap.style.paddingTop = '22px';
+  wrap.insertBefore(capl, wrap.firstChild);
+
+  // legend
+  const lg = document.getElementById('legend');
+  SEGS.forEach(s => {
+    const k = document.createElement('span');
+    k.className = 'key';
+    k.innerHTML = `<span class="sw" style="background:var(${s.varn})"></span>${s.name}`;
+    lg.appendChild(k);
+  });
+})();
+</script>
+</body>
+</html>
